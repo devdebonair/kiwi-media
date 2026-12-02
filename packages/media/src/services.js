@@ -20,7 +20,7 @@ export function getMedia() {
   const tmdb = createTmdb(), torbox = createTorbox(), images = createImageStore(), opensubs = createOpenSubtitles();
   // Readers open streamed files through the local stream cache, which keeps their start and end on disk.
   const streams = createSourceCache({ resolve: (sourceId, options) => sources.linkFor(sourceId, options), log: message => console.log(`[media] ${message}`) });
-  const sources = createSourceService({ torbox, indexers: [createTorrentio(), createNyaa()], inputFor: sourceId => streams.address(sourceId), log: message => console.log(`[media] ${message}`) });
+  const sources = createSourceService({ torbox, indexers: [createTorrentio(), createNyaa()], inputFor: sourceId => streams.address(sourceId), forgetInput: sourceId => streams.forget(sourceId), log: message => console.log(`[media] ${message}`) });
   const subtitles = createSubtitleService({
     resolveInput: async assetId => {
       const asset = db.prepare("SELECT file_path FROM assets WHERE id=?").get(assetId);

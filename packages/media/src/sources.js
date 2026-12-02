@@ -18,9 +18,10 @@ const RECHECK_UNAVAILABLE = 24 * 3600_000;
 const INDEXER_GRACE = 1_500;
 const MAX_STORED = 12;
 const MAX_ATTEMPTS = 3;
-// A file shorter than this share of TMDB's runtime is turned down (a sample, or a cut-off upload). Only checked when
-// TMDB gives a runtime of at least MIN_CHECKED_RUNTIME, so short segments and specials aren't second-guessed.
-const TOO_SHORT = 0.25;
+// A file shorter than this share of TMDB's runtime is turned down (a sample, a cut-off upload, or a short special
+// sitting where the episode should be). Only checked when TMDB gives a runtime of at least MIN_CHECKED_RUNTIME, so
+// short segments and specials aren't second-guessed.
+const TOO_SHORT = 0.5;
 const MIN_CHECKED_RUNTIME = 10 * 60_000;
 
 export class SourceError extends Error {
@@ -95,7 +96,7 @@ async function settleWithGrace(promises, graceMs) {
 
 // `inputFor(sourceId, url)` gives readers (ffprobe, ffmpeg) the address to open for a source; by default the
 // remote link itself, in the app the local stream cache in front of it.
-export function createSourceService({ torbox, indexers = [], probeImpl = probeFile, inputFor = (sourceId, url) => url, indexerGraceMs = INDEXER_GRACE, log = () => {} } = {}) {
+export function createSourceService({ torbox, indexers = [], probeImpl = probeFile, inputFor = (sourceId, url) => url, forgetInput = () => {}, indexerGraceMs = INDEXER_GRACE, log = () => {} } = {}) {
   const links = new Map();
   const linking = new Map();
   const stages = new Map();
@@ -272,18 +273,23 @@ export function createSourceService({ torbox, indexers = [], probeImpl = probeFi
     let lastError = null;
     for (const row of rows.slice(0, MAX_ATTEMPTS)) {
       try {
-        const known = row.status === "selected" && row.torbox_id && row.torbox_file_id ? parse(row.probe_json, null) : null;
+        const expected = parse(asset.metadata_json, {}).runtime;
+        const tooShort = info => expected >= MIN_CHECKED_RUNTIME && info?.durationMs && info.durationMs < expected * TOO_SHORT;
+        // A file remembered from before may be a special picked in the episode's place: look inside the release again.
+        let known = row.status === "selected" && row.torbox_id && row.torbox_file_id ? parse(row.probe_json, null) : null;
+        if (tooShort(known)) known = null;
         const resolved = known
           ? { url: await linkFor(row.id), torrentId: row.torbox_id, file: { id: row.torbox_file_id, name: row.file_name, size: row.file_size } }
           : await resolveRow(asset, title, row, { allowUncached: !rules.requireCached });
         setStage(assetId, "Reading audio and subtitles…");
+        // A different file of the same release: what the stream cache kept of the old one no longer applies.
+        if (!known && row.torbox_file_id != null && resolved.file.id !== row.torbox_file_id) forgetInput(row.id);
         const info = known || await probeImpl(await inputFor(row.id, resolved.url));
         const chosen = chooseTracks(info, playback, { originalLanguage: title.original_language });
         // The file itself is the final word: no audio you can follow means it is the wrong release.
         if (chosen.foreignOnly) throw new SourceError(`audio is only ${[...new Set(info.audio.map(track => track.language || "unknown"))].join("/")}`, { status: 422, code: "wrong-language" });
-        // A fraction of the episode or movie is a sample or a broken upload, not the real thing.
-        const expected = parse(asset.metadata_json, {}).runtime;
-        if (expected >= MIN_CHECKED_RUNTIME && info.durationMs && info.durationMs < expected * TOO_SHORT) {
+        // A fraction of the episode or movie is a sample, a special, or a broken upload, not the real thing.
+        if (tooShort(info)) {
           throw new SourceError(`file is only ${Math.round(info.durationMs / 60_000)} min, expected about ${Math.round(expected / 60_000)}`, { status: 422, code: "too-short" });
         }
         db.prepare("UPDATE playback_sources SET status='candidate' WHERE asset_id=? AND status='selected'").run(assetId);

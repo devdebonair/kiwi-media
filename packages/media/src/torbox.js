@@ -6,12 +6,24 @@ const VIDEO = /\.(mkv|mp4|m4v|avi|mov|webm|ts|m2ts|wmv|flv|mpg|mpeg)$/i;
 const base = name => String(name || "").split("/").pop();
 export const isVideoFile = file => VIDEO.test(file.short_name || file.name || "");
 const SAMPLE = /(?<![a-z0-9])(sample|trailer|featurette|extras?)(?![a-z0-9])/i;
+// Specials, OVAs, and creditless openings/endings that packs carry beside the episodes: in a folder of their own,
+// or named "[Group] OP", "Show - NCED 01", "Show OVA 2". A word like "special" inside an episode title is not enough.
+const EXTRA_FOLDER = /^(?:specials?|sps?|extras?|bonus(?:es)?|featurettes?|ovas?|oads?|omake|nc(?:op|ed)s?|creditless|menus?|scans|trailers?|cms?|pvs?)$/i;
+const EXTRA_NAME = /(?<![a-z0-9])(?:nc[ ._-]?(?:op|ed)|creditless|ova|oad|omake)(?![a-z])|^\s*(?:\[[^\]]*\]\s*)?(?:op|ed|sp|pv|cm)(?:[ ._-]?\d+)?(?=\s*(?:-|\[|\(|$))/i;
+export function isExtraFile(file) {
+  const path = String(file?.name || file?.short_name || "").split("/");
+  return path.slice(0, -1).some(folder => EXTRA_FOLDER.test(folder.trim())) || EXTRA_NAME.test(base(file?.short_name || file?.name));
+}
 
-// Chooses the file inside a torrent that holds the requested movie or episode.
+// Chooses the file inside a torrent that holds the requested movie or episode. Specials and extras are only
+// chosen when a special (season 0) is what was asked for.
 export function pickFile(files, target, { fileName } = {}) {
   const videos = (files || []).filter(isVideoFile);
   if (!videos.length) return null;
-  const real = videos.filter(file => !SAMPLE.test(base(file.name))).length ? videos.filter(file => !SAMPLE.test(base(file.name))) : videos;
+  const notSamples = videos.filter(file => !SAMPLE.test(base(file.name))).length ? videos.filter(file => !SAMPLE.test(base(file.name))) : videos;
+  const main = notSamples.filter(file => !isExtraFile(file));
+  const real = target.type !== "movie" && target.season === 0 ? notSamples : main.length || target.type !== "movie" ? main : notSamples;
+  if (!real.length) return null;
   const largest = list => [...list].sort((a, b) => (b.size || 0) - (a.size || 0))[0];
   if (target.type === "movie") {
     if (real.length === 1) return real[0];
@@ -31,7 +43,8 @@ export function pickFile(files, target, { fileName } = {}) {
   const matches = real.filter(file => {
     const parsed = parseRelease(base(file.name));
     if (parsed.episodes.length) return pairs.some(pair => parsed.season === pair.season && parsed.episodes.includes(pair.episode)) || (target.isAnime && target.absolute != null && parsed.episodes.includes(target.absolute) && parsed.season === 1);
-    if (target.isAnime && target.absolute != null && parsed.absolute != null) return parsed.absolute === target.absolute;
+    // Absolute numbering ("[Group] Show - 14"): the show's own count, or plain episode numbers in a first season.
+    if (parsed.absolute != null) return parsed.absolute === (target.absolute ?? (target.season === 1 ? target.episode : null));
     return false;
   });
   if (matches.length) return largest(matches);
