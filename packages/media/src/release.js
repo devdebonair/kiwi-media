@@ -85,6 +85,11 @@ function parseAbsolute(text, strip) {
   if (match) return Number(match[1]);
   match = cleaned.match(/(?<![a-z0-9])(?:ep?|episode)[ ._-]?(\d{1,4})(?:v\d)?(?![a-z0-9])/i);
   if (match) return Number(match[1]);
+  // Files in a pack often drop the show name: "[Group] 02 - Episode Title [BD].mkv".
+  if (/^\s*\[[^\]]+\]/.test(text)) {
+    match = cleaned.match(/^(\d{1,3})(?:v\d)?\s+-\s+\S/);
+    if (match) return Number(match[1]);
+  }
   return null;
 }
 

@@ -642,6 +642,30 @@ test('a release far shorter than the episode is turned down, and the file that p
   } finally { media.setMedia(saved); }
 });
 
+test('an episode remembered as playing from a short special looks inside its release again and finds the episode', async () => {
+  const title = db.prepare("SELECT id FROM titles WHERE tmdb_id=100").get();
+  const assetId = `${title.id}-s01e02`;
+  db.prepare("DELETE FROM playback_sources WHERE asset_id=?").run(assetId);
+  // What an earlier pick left behind: the release's 10-minute special (file 3) stored as the episode.
+  const at = new Date().toISOString();
+  db.prepare(`INSERT INTO playback_sources (id,asset_id,kind,info_hash,release_name,file_name,status,torbox_id,torbox_file_id,probe_json,created_at,updated_at)
+    VALUES ('remembered-special',?,'torbox',?,'Test.Show.S01.1080p.WEB-DL.x264-GRP','Sample.mkv','selected',77,3,?,?,?)`)
+    .run(assetId, 'a'.repeat(40), JSON.stringify({ ...probeInfo, durationMs: 10 * 60_000 }), at, at);
+  const forgotten = [];
+  let probes = 0;
+  const sources = media.createSourceService({ torbox, indexers: [], probeImpl: async () => { probes++; return probeInfo; }, forgetInput: key => forgotten.push(key) });
+  const saved = media.getMedia();
+  try {
+    media.setMedia({ ...saved, sources });
+    const response = await post(`/api/v1/assets/${assetId}/stream`, { caps: [] });
+    assert.equal(response.statusCode, 200, response.body);
+    assert.equal(probes, 1, 'the remembered tracks were not trusted');
+    const row = db.prepare("SELECT status, torbox_file_id FROM playback_sources WHERE id='remembered-special'").get();
+    assert.deepEqual({ ...row }, { status: 'selected', torbox_file_id: 1 }, 'the same release now plays episode 2');
+    assert.deepEqual(forgotten, ['remembered-special'], 'what the stream cache kept of the special is dropped');
+  } finally { media.setMedia(saved); }
+});
+
 test('a movie keeps the length of its file when its details are synced again', async () => {
   const movie = await media.openTitle('movie', 300, media.getMedia().tmdb);
   const assetId = db.prepare("SELECT id FROM assets WHERE title_id=?").get(movie.id).id;

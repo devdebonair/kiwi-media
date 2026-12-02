@@ -53,3 +53,11 @@ test("anime season labels: 'S2 - 05' and '2nd Season - 05' are episode 5 of seas
     assert.equal(parsed.seasonPack, false, name);
   }
 });
+
+test("pack files that drop the show name ('[Group] 02 - Title') are numbered by their leading episode number", () => {
+  assert.equal(parseRelease("[WBDP] 02 - Girls are Awesome [BD][1080p-FLAC-FLAC] [F06B9A75].mkv").absolute, 2);
+  assert.equal(parseRelease("[Group] 12v2 - Keeper of the Herb Garden [1080p].mkv").absolute, 12);
+  // The usual fansub form still wins, and a bare leading number without a group tag is left alone.
+  assert.equal(parseRelease("[SubsPlease] 86 - Eighty Six - 05 (1080p).mkv").absolute, 5);
+  assert.equal(parseRelease("2001 - A Space Odyssey.mkv").absolute, null);
+});
