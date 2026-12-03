@@ -10,7 +10,7 @@ import { ConfigError, destinationFor, downloadBlocker } from "@kiwi/downloads";
 import {
   LANGUAGES, MEDIA_DOWNLOADER_ID, MEDIA_SCHEME, SourceError, assetSummary, cacheSummary, clearHttpCache, continueWatching, defaultRules, describeLocalTracks, describePrepared,
   getDownloadSettings, getMedia, getPlayback, getProvider, getRules, getTitle, imageUrl, inMyList, libraryTitles, nextUp, openTitle, providerDefinitions,
-  publicProvider, publicSeasons, publicTitle, resetRules, segmentsFor, saveDownloadSettings, savePlayback, saveProvider, saveRules, setAnime, setLibrary, startRemux, planStart, createHlsSessions, startAtBeginning, ensureSeason, ensureAllSeasons, playbackPlan,
+  publicProvider, publicSeasons, publicTitle, resetRules, segmentsFor, saveDownloadSettings, savePlayback, saveProvider, saveRules, setAnime, setLibrary, startRemux, planStart, createHlsSessions, videoEncoder, startAtBeginning, ensureSeason, ensureAllSeasons, playbackPlan,
 } from "@kiwi/media";
 
 const userId = currentUserId;
@@ -488,12 +488,14 @@ export function registerMedia(app, { resolveTopic }) {
     const { start, video } = streamQuery(req.query);
     const audio = Math.max(0, Math.min(Number(req.query.audio) || 0, 31));
     const { input, plan } = await startPlan(assetId, start, video);
+    const encoder = video === "transcode" ? await videoEncoder() : undefined;
+    const onFallback = reason => req.log.warn({ reason }, "GPU encoding failed; encoding on the CPU instead");
     if (req.query.hls === "1") {
       const codec = req.query.codec === "hevc" ? "hevc" : undefined;
-      const session = await hls.start({ input, plan, audioPosition: audio, video, videoCodec: codec, key: [assetId, start, audio, video, codec || ""].join("|") });
+      const session = await hls.start({ input, plan, audioPosition: audio, video, videoCodec: codec, encoder, onFallback, key: [assetId, start, audio, video, codec || ""].join("|") });
       return reply.header("Cache-Control", "no-store").redirect(`/api/v1/hls/${session.id}/index.m3u8`, 302);
     }
-    const job = startRemux({ input, plan, audioPosition: audio, video, videoCodec: req.query.codec === "hevc" ? "hevc" : undefined });
+    const job = startRemux({ input, plan, audioPosition: audio, video, videoCodec: req.query.codec === "hevc" ? "hevc" : undefined, encoder, onFallback });
     reply.raw.on("close", () => job.stop());
     reply.header("Content-Type", "video/mp4").header("Cache-Control", "no-store").header("X-Accel-Buffering", "no");
     return reply.send(job.stream);

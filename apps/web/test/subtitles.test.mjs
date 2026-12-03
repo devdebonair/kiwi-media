@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { activeCues, cueLines, parseVtt } from "../src/subtitle-cues.mjs";
-import { createTimelineMedia, planSeek } from "../src/timeline-media.mjs";
+import { createTimelineMedia, localEndOf, planSeek } from "../src/timeline-media.mjs";
 
 const vtt = `WEBVTT
 
@@ -56,8 +56,17 @@ test("a wrapped video reports whole-movie time and routes seeks through the play
 });
 
 test("seeking inside received data is local; beyond it restarts the stream at the target", () => {
-  assert.deepEqual(planSeek({ target: 105, offset: 100, bufferedEnd: 20 }), { type: "local", time: 5 });
-  assert.deepEqual(planSeek({ target: 90, offset: 100, bufferedEnd: 20 }), { type: "restart", offset: 90 });
-  assert.deepEqual(planSeek({ target: 500, offset: 100, bufferedEnd: 20 }), { type: "restart", offset: 500 });
-  assert.deepEqual(planSeek({ target: 100, offset: 100, bufferedEnd: 0 }), { type: "local", time: 0 });
+  assert.deepEqual(planSeek({ target: 105, offset: 100, localEnd: 20 }), { type: "local", time: 5 });
+  assert.deepEqual(planSeek({ target: 90, offset: 100, localEnd: 20 }), { type: "restart", offset: 90 });
+  assert.deepEqual(planSeek({ target: 500, offset: 100, localEnd: 20 }), { type: "restart", offset: 500 });
+  assert.deepEqual(planSeek({ target: 100, offset: 100, localEnd: 0 }), { type: "local", time: 0 });
+});
+
+test("a stream the browser cannot seek in has nothing to jump to locally, however much has loaded", () => {
+  const ranges = list => ({ length: list.length, start: i => list[i][0], end: i => list[i][1] });
+  const piped = { currentTime: 8, buffered: ranges([[0, 30]]), seekable: ranges([[0, 0]]) };
+  assert.equal(localEndOf(piped), 0);
+  assert.deepEqual(planSeek({ target: 120, offset: 100, localEnd: localEndOf(piped) }), { type: "restart", offset: 120 });
+  assert.equal(localEndOf({ ...piped, seekable: ranges([[0, 600]]) }), 30);
+  assert.equal(localEndOf({ ...piped, seekable: ranges([]) }), 0);
 });

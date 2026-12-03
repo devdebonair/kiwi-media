@@ -6,7 +6,7 @@ import { usePlaybackSession } from './playback-session.jsx';
 import { SubtitleLayer, useSubtitleCues, useSubtitleStyle } from './subtitle-layer.jsx';
 import { AudioMenu, SourceMenu, SubtitleMenu } from './player-menus.jsx';
 import { applyPreference, loadPreference, savePreference } from './track-preferences.mjs';
-import { bufferedEndOf, createTimelineMedia, planSeek } from './timeline-media.mjs';
+import { createTimelineMedia, localEndOf, planSeek } from './timeline-media.mjs';
 import { detectEnvironment, planPlayback, remuxUrl } from './playback-plan.mjs';
 import { ClipEditor, ClipTimeline } from './clips.jsx';
 import { useSession } from './profiles.jsx';
@@ -130,9 +130,9 @@ export function VideoPlayer({ asset, api, mediaRef, initialSeconds = 0, onEnded,
     const target = Math.max(0, Math.min(state.total || Infinity, value));
     setPosition(target);
     if (!state.remux) { el.currentTime = target; return; }
-    const plan = planSeek({ target, offset: state.origin, bufferedEnd: bufferedEndOf(el) });
+    const plan = planSeek({ target, offset: state.origin, localEnd: localEndOf(el) });
     if (plan.type === 'local') el.currentTime = plan.time;
-    // A target just past what has loaded, within the second the stream was asked to start at, is the same stream.
+    // A target just past what can be reached, within the second the stream was asked to start at, is the same stream.
     else if (Math.floor(plan.offset) === state.offset) el.currentTime = Math.max(0, target - state.origin);
     else { keepPlaying.current = true; setOffset(Math.floor(plan.offset)); }
   }, []);
@@ -154,9 +154,8 @@ export function VideoPlayer({ asset, api, mediaRef, initialSeconds = 0, onEnded,
       setIsFullscreen(active);
       setControlsVisible(!active);
       clearTimeout(controlsTimer.current);
-      if (active && shell.current?.querySelector('.kiwi-controls')?.contains(document.activeElement)) {
-        document.activeElement.blur();
-      }
+      // Focus the player itself: the keyboard keeps working, and a focused control doesn't pin the controls open.
+      if (active) shell.current.focus({ preventScroll: true });
     };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     return () => {
@@ -222,6 +221,34 @@ export function VideoPlayer({ asset, api, mediaRef, initialSeconds = 0, onEnded,
     if (catalog || remux) { keepPlaying.current = true; setOffset(Math.floor(here)); setTranscode(true); setMessage(''); return; }
     setPreparing(true);
     setMessage('Preparing a compatible version…');
+  };
+  // Dragging along the timeline of a repackaged stream only moves the marker; the stream jumps once it is let go,
+  // instead of restarting for every point passed over.
+  const [scrub, setScrub] = useState(null);
+  const drag = useRef(null);
+  const startDrag = () => {
+    const state = drag.current = { value: null };
+    const release = () => {
+      window.removeEventListener('pointerup', release);
+      window.removeEventListener('pointercancel', release);
+      drag.current = null;
+      setScrub(null);
+      if (state.value != null) seekTo(state.value);
+    };
+    window.addEventListener('pointerup', release);
+    window.addEventListener('pointercancel', release);
+  };
+  const slide = value => {
+    if (!live.current.remux || !drag.current) { seekTo(value); return; }
+    drag.current.value = value;
+    setScrub(value);
+  };
+  const marker = scrub ?? position;
+  const nudgeVolume = step => {
+    const el = video.current;
+    if (!el) return;
+    el.volume = Math.max(0, Math.min(1, Math.round(((el.muted ? 0 : el.volume) + step) * 20) / 20));
+    el.muted = false;
   };
   const toggle = () => {
     const el = video.current;
@@ -298,8 +325,13 @@ export function VideoPlayer({ asset, api, mediaRef, initialSeconds = 0, onEnded,
     onPointerMove={event => { if (event.pointerType === 'mouse') revealControls(); }}
     onPointerDown={event => { if (event.pointerType !== 'mouse') revealControls(); }}
     onKeyDown={event => {
-    if (event.target !== event.currentTarget) return;
-    if ([' ', 'k', 'ArrowLeft', 'ArrowRight', 'm', 'f', 'c', ...(clipTools ? ['i', 'o'] : [])].includes(event.key)) event.preventDefault();
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    // Arrows seek and set the volume wherever focus is in the player, including on its buttons and sliders. Menus,
+    // the clip editor, clip handles and the speed list keep their own arrow keys.
+    const arrow = event.key.startsWith('Arrow') && event.target.matches('button, .kiwi-seek, .kiwi-volume') && !event.target.closest('.player-menu, .clip-editor');
+    if (event.target !== event.currentTarget && !arrow) return;
+    if (event.key.startsWith('Arrow')) revealControls();
+    if ([' ', 'k', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'm', 'f', 'c', ...(clipTools ? ['i', 'o'] : [])].includes(event.key)) event.preventDefault();
     // I and O mark a clip's in and out points at the playhead, opening a new clip if none is being edited.
     if (clipTools && (event.key === 'i' || event.key === 'o') && total > 0) {
       const edge = event.key === 'i' ? 'start' : 'end';
@@ -309,6 +341,8 @@ export function VideoPlayer({ asset, api, mediaRef, initialSeconds = 0, onEnded,
     if (event.key === ' ' || event.key === 'k') toggle();
     if (event.key === 'ArrowLeft') seekTo(position - 10);
     if (event.key === 'ArrowRight') seekTo(position + 10);
+    if (event.key === 'ArrowUp') nudgeVolume(0.05);
+    if (event.key === 'ArrowDown') nudgeVolume(-0.05);
     if (event.key === 'm' && video.current) video.current.muted = !video.current.muted;
     if (event.key === 'f') fullscreen();
     if (event.key === 'c') toggleSubtitles();
@@ -348,7 +382,7 @@ export function VideoPlayer({ asset, api, mediaRef, initialSeconds = 0, onEnded,
         : (preparing || failed) ? <div className="kiwi-status" role="status"><span className="kiwi-status-mark">{failed ? '!' : '◌'}</span><strong>{failed ? 'Playback unavailable' : 'Getting your video ready'}</strong><p>{message}</p>{failed && <button onClick={() => { setFailed(false); setMessage(''); if (catalog) session.retry(); else video.current?.load(); }}> <ArrowClockwise size={18} /> Try again</button>}{!catalog && <a href={original} download>Download original</a>}</div>
         : clipEnded && !playing ? <div className="clip-ended" role="status"><strong>{clipEnded.preview ? 'End of preview' : 'End of clip'}</strong>
           <div><button onClick={() => { setClipEnded(null); clipTools.play(clipEnded, { preview: clipEnded.preview }); }}><Repeat size={16} /> Replay</button><button onClick={() => { setClipEnded(null); video.current?.play().catch(() => {}); }}><Play size={16} weight="fill" /> Keep watching</button></div></div>
-        : ready && !playing ? <button className="kiwi-big-play" aria-label="Play video" onClick={toggle}><Play size={30} weight="fill" /></button>
+        : ready && !playing ? <button className="kiwi-big-play" aria-label="Play video" onClick={() => { shell.current.focus({ preventScroll: true }); toggle(); }}><Play size={30} weight="fill" /></button>
         : waiting && <span className="kiwi-buffering" role="status">Buffering…</span>}
       {screenReady && overlay}
     </div>
@@ -358,7 +392,7 @@ export function VideoPlayer({ asset, api, mediaRef, initialSeconds = 0, onEnded,
       {menu === 'audio' && <AudioMenu tracks={audioTracks} selected={selectedAudio} onSelect={chooseAudio} repackaged={remux || selectedAudio !== defaultAudio} />}
       {menu === 'source' && catalog && <SourceMenu api={api} assetId={asset.id} current={info?.source} onPick={source => switchSource({ sourceId: source.id })} onSearchAgain={() => switchSource({ rediscover: true })} />}
       <div className="kiwi-timeline">
-      <input className="kiwi-seek" aria-label="Seek video" aria-valuetext={`${time(position)} of ${time(total)}`} type="range" min="0" max={total || 1} step="0.1" value={Math.min(position, total || 1)} disabled={!total || preparing || failed || !ready} onInput={event => seekTo(Number(event.currentTarget.value))} style={{ '--progress': `${total ? position / total * 100 : 0}%` }} />
+      <input className="kiwi-seek" aria-label="Seek video" aria-valuetext={`${time(marker)} of ${time(total)}`} type="range" min="0" max={total || 1} step="0.1" value={Math.min(marker, total || 1)} disabled={!total || preparing || failed || !ready} onPointerDown={startDrag} onInput={event => slide(Number(event.currentTarget.value))} style={{ '--progress': `${total ? marker / total * 100 : 0}%` }} />
       {clipTools && ready && <ClipTimeline tools={clipTools} totalMs={total * 1000} onScrub={scrubTo} onPlayClip={clip => clipTools.play(clip)} />}
       </div>
       <div className="kiwi-control-row">
@@ -366,7 +400,7 @@ export function VideoPlayer({ asset, api, mediaRef, initialSeconds = 0, onEnded,
         <button aria-label={playing ? 'Pause' : 'Play'} disabled={preparing || failed || !ready} onClick={toggle}>{playing ? <Pause weight="fill" /> : <Play weight="fill" />}</button>
         <button aria-label="Next" title={asset.catalog?.next ? 'Next episode' : 'Next video in playlist'} disabled={!onNext} onClick={onNext}><SkipForward weight="fill" /></button>
         <button className="kiwi-skip" aria-label="Back 10 seconds" onClick={() => seekTo(position - 10)}><ArrowCounterClockwise /></button>
-        <span className="kiwi-time">{time(position)} <span>/ {time(total)}</span></span>
+        <span className="kiwi-time">{time(marker)} <span>/ {time(total)}</span></span>
         <div className="kiwi-control-spacer" />
         <button aria-label={muted ? 'Unmute' : 'Mute'} onClick={() => { if (video.current) video.current.muted = !muted; }}>{muted || volume === 0 ? <SpeakerSlash /> : <SpeakerHigh />}</button>
         <input className="kiwi-volume" type="range" aria-label="Volume" min="0" max="1" step="0.05" value={muted ? 0 : volume} onChange={event => { if (video.current) { video.current.volume = Number(event.target.value); video.current.muted = false; } }} />

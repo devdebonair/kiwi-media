@@ -2,6 +2,8 @@ import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { decodeArgs, encodeArgs, SOFTWARE } from "./encoder.js";
 
 // Where a repackaged stream starts. Copied video can only begin on a keyframe, which is usually a second or more before the asked-for time, while
 // audio is cut exactly there. MP4 cannot leave a hole at the start of a track, so the muxer stretched the first
@@ -45,8 +47,8 @@ export async function planStart({ input, start = 0, video = "copy", probe = prob
   return padded(seek, false, keyframe.time - seek, keyframe.time);
 }
 
-function inputArgs(input, { seek, accurate }, audioPosition) {
-  const args = ["-nostdin", "-v", "error"];
+function inputArgs(input, { seek, accurate }, audioPosition, { video, encoder }) {
+  const args = ["-nostdin", "-v", "error", ...(video === "copy" ? [] : decodeArgs(encoder))];
   if (/^https?:/i.test(input)) args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-user_agent", "Kiwi/1.0");
   if (seek > 0) args.push("-ss", seek.toFixed(3), ...(accurate ? [] : ["-noaccurate_seek"]));
   return [...args, "-i", input, "-map", "0:v:0", "-map", `0:a:${audioPosition}?`];
@@ -59,22 +61,39 @@ function audioArgs({ firstPts }) {
   return ["-af", resample, "-c:a", "aac", "-ac", "2", "-b:a", "192k"];
 }
 
-function codecArgs({ video, videoCodec, maxHeight, keyframeSeconds }) {
+function codecArgs({ video, videoCodec, maxHeight, keyframeSeconds, encoder }) {
   if (video === "copy") return ["-c:v", "copy", ...(videoCodec === "hevc" ? ["-tag:v", "hvc1"] : [])];
   const filter = [maxHeight ? `scale=-2:'min(${maxHeight},ih)'` : "scale=trunc(iw/2)*2:trunc(ih/2)*2", "format=yuv420p"].join(",");
-  return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-vf", filter, ...(keyframeSeconds ? ["-force_key_frames", `expr:gte(t,n_forced*${keyframeSeconds})`] : [])];
+  return [...encodeArgs(encoder, { forcedKeyframes: Boolean(keyframeSeconds) }), "-vf", filter, ...(keyframeSeconds ? ["-force_key_frames", `expr:gte(t,n_forced*${keyframeSeconds})`] : [])];
 }
+
+// The encoders to try, in order: the one asked for, then the CPU if that was the GPU.
+const attempts = (video, encoder) => video === "copy" || encoder === SOFTWARE ? [SOFTWARE] : [encoder, SOFTWARE];
+const lastLine = text => text.trim().split("\n").pop();
 
 // Repackages a video for the browser as it plays: the chosen audio track (re-encoded to AAC), and the
 // video copied untouched or re-encoded to H.264 when the browser cannot decode the original.
 // Output is fragmented MP4 piped as it is made, so playback starts at once; seeking restarts it at a new offset.
-export function startRemux({ input, plan = { seek: 0, accurate: true, firstPts: null }, audioPosition = 0, video = "copy", videoCodec, maxHeight } = {}) {
-  const args = [...inputArgs(input, plan, audioPosition), "-sn", "-dn", "-map_chapters", "-1", ...codecArgs({ video, videoCodec, maxHeight }),
-    ...audioArgs(plan), "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"];
-  const child = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
-  let errors = "";
-  child.stderr.on("data", chunk => { errors = (errors + chunk).slice(-2000); });
-  return { child, stream: child.stdout, errors: () => errors, stop: () => { if (!child.killed) child.kill("SIGKILL"); } };
+export function startRemux({ input, plan = { seek: 0, accurate: true, firstPts: null }, audioPosition = 0, video = "copy", videoCodec, maxHeight, encoder = SOFTWARE, onFallback = () => {} } = {}) {
+  const stream = new PassThrough();
+  let child, errors = "", stopped = false;
+  const run = ([current, ...rest]) => {
+    const args = [...inputArgs(input, plan, audioPosition, { video, encoder: current }), "-sn", "-dn", "-map_chapters", "-1", ...codecArgs({ video, videoCodec, maxHeight, encoder: current }),
+      ...audioArgs(plan), "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"];
+    const running = child = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+    let produced = false;
+    errors = "";
+    running.stderr.on("data", chunk => { errors = (errors + chunk).slice(-2000); });
+    running.stdout.once("data", () => { produced = true; });
+    running.stdout.pipe(stream, { end: false });
+    running.once("close", code => {
+      // Output already sent cannot be taken back, so only a run that produced nothing is started over.
+      if (code !== 0 && !produced && !stopped && rest.length) { onFallback(lastLine(errors)); run(rest); }
+      else stream.end();
+    });
+  };
+  run(attempts(video, encoder));
+  return { get child() { return child; }, stream, errors: () => errors, stop: () => { stopped = true; if (!child.killed) child.kill("SIGKILL"); } };
 }
 
 // The HLS playlist grows while ffmpeg works (an EVENT playlist). Without a start point, AVPlayer joins such a playlist
@@ -108,7 +127,7 @@ export function createHlsSessions({ directory, idleMs = 90_000, max = 4 } = {}) 
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
   return {
-    async start({ input, plan = { seek: 0, accurate: true, firstPts: null }, audioPosition = 0, video = "copy", videoCodec, key }) {
+    async start({ input, plan = { seek: 0, accurate: true, firstPts: null }, audioPosition = 0, video = "copy", videoCodec, key, encoder = SOFTWARE, onFallback = () => {} }) {
       const existing = key && sessions.get(byKey.get(key));
       if (existing) { existing.touched = Date.now(); await existing.ready; return { id: byKey.get(key) }; }
       // Only a few at a time: a new one pushes out the one idle the longest.
@@ -116,15 +135,20 @@ export function createHlsSessions({ directory, idleMs = 90_000, max = 4 } = {}) 
       const id = randomBytes(12).toString("hex");
       const dir = join(directory, id);
       mkdirSync(dir, { recursive: true });
-      const args = [...inputArgs(input, plan, audioPosition), "-sn", "-dn", "-map_chapters", "-1", ...codecArgs({ video, videoCodec, keyframeSeconds: 4 }),
-        ...audioArgs(plan),
-        "-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
-        "-hls_segment_filename", join(dir, "seg%05d.m4s"), "-hls_flags", "independent_segments+temp_file", join(dir, "index.m3u8")];
-      const child = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
+      const session = { dir, child: null, key, touched: Date.now(), timer: null, ready: null };
       let errors = "", exited = false;
-      child.stderr.on("data", chunk => { errors = (errors + chunk).slice(-2000); });
-      child.once("close", () => { exited = true; });
-      const session = { dir, child, key, touched: Date.now(), timer: null, ready: null };
+      const run = current => {
+        const args = [...inputArgs(input, plan, audioPosition, { video, encoder: current }), "-sn", "-dn", "-map_chapters", "-1", ...codecArgs({ video, videoCodec, keyframeSeconds: 4, encoder: current }),
+          ...audioArgs(plan),
+          "-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
+          "-hls_segment_filename", join(dir, "seg%05d.m4s"), "-hls_flags", "independent_segments+temp_file", join(dir, "index.m3u8")];
+        session.child = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
+        errors = ""; exited = false;
+        session.child.stderr.on("data", chunk => { errors = (errors + chunk).slice(-2000); });
+        session.child.once("close", () => { exited = true; });
+      };
+      const [first, ...rest] = attempts(video, encoder);
+      run(first);
       session.timer = setInterval(() => { if (Date.now() - session.touched > idleMs) close(id); }, 10_000);
       session.timer.unref?.();
       sessions.set(id, session);
@@ -134,7 +158,11 @@ export function createHlsSessions({ directory, idleMs = 90_000, max = 4 } = {}) 
         for (let tries = 0; tries < 300; tries++) {
           const playlist = join(dir, "index.m3u8");
           if (existsSync(playlist) && /#EXTINF/.test(readFileSync(playlist, "utf8"))) return;
-          if (exited) { close(id); throw new Error(errors.trim().split("\n").pop() || "The stream could not be prepared."); }
+          if (exited) {
+            // A session closed to make room stays closed; otherwise a failure on the GPU is tried again on the CPU.
+            if (rest.length && sessions.has(id)) { onFallback(lastLine(errors)); run(rest.shift()); continue; }
+            close(id); throw new Error(lastLine(errors) || "The stream could not be prepared.");
+          }
           await wait(100);
         }
         close(id);

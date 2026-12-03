@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { decodeArgs, encodeArgs, SOFTWARE, videoEncoder } from '@kiwi/media';
 
 // A single encoder keeps large libraries from exhausting the host. Completed
 // outputs are atomic and keyed by source identity so edits invalidate the cache.
@@ -41,14 +42,20 @@ export function createPlaybackCache(directory, { onError = () => {} } = {}) {
           return;
         }
       } catch { /* If probing or repackaging fails, try decoding and encoding. */ }
-      await exec('ffmpeg', [
-      '-nostdin', '-v', 'error', '-y', '-threads', '2', '-i', source,
-      '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn',
-      '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
-      '-pix_fmt', 'yuv420p', '-threads', '2', '-c:a', 'aac', '-ac', '2',
-      '-b:a', '160k', '-movflags', '+faststart', temporary,
-    ], options);
+      const encode = encoder => exec('ffmpeg', [
+        '-nostdin', '-v', 'error', '-y', ...decodeArgs(encoder), '-threads', '2', '-i', source,
+        '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn',
+        '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+        ...encodeArgs(encoder),
+        '-pix_fmt', 'yuv420p', '-threads', '2', '-c:a', 'aac', '-ac', '2',
+        '-b:a', '160k', '-movflags', '+faststart', temporary,
+      ], options);
+      const encoder = await videoEncoder();
+      try { await encode(encoder); }
+      catch (error) {
+        if (encoder === SOFTWARE) throw error;
+        await encode(SOFTWARE);
+      }
     };
     convert()
       .then(() => rename(temporary, file))
