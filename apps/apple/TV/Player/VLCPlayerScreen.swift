@@ -496,8 +496,10 @@ final class VLCPlayback {
             myLikes = detail.myLikes
             nextAssetId = detail.catalog?.next?.id
             // Catalog titles need the server to find a source first, as with the system player.
+            var audioPosition: Int?
             for _ in 0..<180 {
                 let (info, code) = try await api.prepareStream(assetId)
+                audioPosition = info.chosen?.audioPosition
                 if code != 202 || info.status == "ready" { break }
                 phase = .loading(info.stage ?? "Getting this ready…")
                 try await Task.sleep(for: .seconds(1))
@@ -509,6 +511,9 @@ final class VLCPlayback {
             if let host = url.host() {
                 for cookie in api.cookies() { media.storeCookie("\(cookie.name)=\(cookie.value)", forHost: host, path: "/") }
             }
+            // Start with the track the server chose from the audio language settings. On its own VLC plays the one
+            // the file marks as default, which is often another language.
+            if let audioPosition { media.addOption(":audio-track=\(audioPosition)") }
             // Open from the real beginning and seek once it's playing. VLC's `:start-time` option would make the
             // resume point the start of the timeline, so the bar would only cover what's left.
             let start = PlayerSession.resumePoint(detail, startOver: startOver)
