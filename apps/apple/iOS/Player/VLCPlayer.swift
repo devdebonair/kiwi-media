@@ -99,8 +99,10 @@ final class VLCPlayerController: UIViewController {
             let detail = try await api.asset(assetId)
             (model.title, model.subtitle) = Self.titles(for: detail)
             // Catalog titles need the server to find a source first, as with the system player.
+            var audioPosition: Int?
             for _ in 0..<180 {
                 let (info, code) = try await api.prepareStream(assetId)
+                audioPosition = info.chosen?.audioPosition
                 if code != 202 || info.status == "ready" { break }
                 model.phase = .loading(info.stage ?? "Getting this ready…")
                 try await Task.sleep(for: .seconds(1))
@@ -111,6 +113,9 @@ final class VLCPlayerController: UIViewController {
             if let host = url.host() {
                 for cookie in api.cookies() { media.storeCookie("\(cookie.name)=\(cookie.value)", forHost: host, path: "/") }
             }
+            // Start with the track the server chose from the audio language settings. On its own VLC plays the one
+            // the file marks as default, which is often another language.
+            if let audioPosition { media.addOption(":audio-track=\(audioPosition)") }
             let start = PlayerSession.resumePoint(detail, startOver: startOver)
             if start > 0 { media.addOption(":start-time=\(start)") }
             player.media = media
